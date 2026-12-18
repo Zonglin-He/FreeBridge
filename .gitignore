@@ -1,0 +1,15 @@
+/.venv*/
+/data/
+/runs/
+/paper.*
+/fig.png
+/bbbc.html
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+*.pth
+*.pt
+*.npz

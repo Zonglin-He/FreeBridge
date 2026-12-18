@@ -1,0 +1,20 @@
+{
+  "data_sha256": "3e9ed3a427a9e04e9b16577adf76021e096c0038ead9ff5d6ac6a400426c2d20",
+  "seeds": [
+    0,
+    1,
+    2
+  ],
+  "torch": "2.8.0+cpu",
+  "numpy": "2.3.3",
+  "device": "cpu",
+  "threads": 4,
+  "counts": {
+    "train/control": 227,
+    "test/control": 187,
+    "train/nocodazole@1": 65,
+    "test/nocodazole@1": 53,
+    "train/taxol@0.3": 58,
+    "test/taxol@0.3": 49
+  }
+}

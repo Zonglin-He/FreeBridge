@@ -1,0 +1,11 @@
+# Tested CPU stack for the image pipeline on Python 3.11.
+torch==2.8.0
+torchvision==0.23.0
+numpy==1.26.4
+scipy==1.15.3
+scikit-learn==1.6.1
+cellpose==3.1.1.2
+numba==0.61.2
+opencv-python-headless==4.10.0.84
+imagecodecs==2024.12.30
+tifffile==2025.6.11

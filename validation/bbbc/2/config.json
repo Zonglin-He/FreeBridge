@@ -1,0 +1,23 @@
+{
+  "architecture": {
+    "dim": 2048,
+    "conditions": 2,
+    "width": 512,
+    "layers": 6
+  },
+  "objective": {
+    "steps": 50,
+    "sigma": 0.1,
+    "bank_weight": 0.5,
+    "end_weight": 1.0,
+    "endpoint": "paired"
+  },
+  "seed": 2,
+  "names": [
+    "nocodazole@1",
+    "taxol@0.3"
+  ],
+  "updates": 3,
+  "batch": 256,
+  "lr": 0.0003
+}
