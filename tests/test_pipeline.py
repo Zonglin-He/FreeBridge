@@ -117,7 +117,11 @@ def test_multiseed_checkpoint_replay(tmp_path):
     assert (saved / "metrics.json").read_bytes() == (
         replay / "1" / "metrics.json"
     ).read_bytes()
-    z = np.load(saved / "paths-0.npz")["z"]
+    with np.load(saved / "paths-0.npz") as paths:
+        assert paths.files == ["z", "times", "condition"]
+        np.testing.assert_array_equal(paths["times"], np.linspace(0, 1, 11))
+        assert paths["condition"].item() == "left"
+        z = paths["z"]
     assert z.shape == (11, 9, 2)
     model, config = restore(saved / "bridge.pt")
     inputs = z[0, :3]

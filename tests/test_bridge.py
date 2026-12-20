@@ -3,7 +3,73 @@ import math
 import pytest
 import torch
 
-from freebridge.bridge import Drift, Objective, integrate, nearest_sq
+from freebridge.bridge import Drift, Objective, endpoint_loss, integrate, nearest_sq
+from freebridge.dynamics import euler_maruyama
+from freebridge.sample import observed_states
+
+
+def test_streamed_steps_match_legacy_observer():
+    """A nonconstant velocity distinguishes left and right endpoints."""
+
+    def drift(state, time, condition):
+        return state * 0.5 + time
+
+    source = torch.tensor([[1.0], [-2.0]])
+    noise = torch.arange(8.0).reshape(4, 2, 1)
+    observed = []
+    terminal = integrate(
+        drift,
+        source,
+        None,
+        4,
+        0.5,
+        noise=noise,
+        visit=lambda k, z, u: observed.append((k, z, u)),
+    )
+    steps = list(euler_maruyama(drift, source, None, 4, 0.5, noise=noise))
+    assert len(observed) == len(steps) == 4
+    for k, state, velocity in observed:
+        torch.testing.assert_close(state, steps[k].state)
+        torch.testing.assert_close(velocity, drift(state, k / 4, None))
+        expected = state + velocity / 4 + 0.25 * noise[k]
+        torch.testing.assert_close(steps[k].next_state, expected)
+    torch.testing.assert_close(terminal, steps[-1].next_state)
+
+
+@pytest.mark.parametrize("nfe", [10, 20, 50])
+def test_observation_grid_matches_solver_states(nfe):
+    source = torch.zeros(3, 2)
+    conditions = torch.zeros(3, dtype=torch.long)
+
+    def drift(state, time, condition):
+        return state + time
+
+    observations = list(
+        observed_states(
+            drift,
+            source,
+            conditions,
+            nfe=nfe,
+            sigma=0.1,
+            generator=torch.Generator().manual_seed(7),
+        )
+    )
+    steps = euler_maruyama(
+        drift, source, conditions, nfe, 0.1, generator=torch.Generator().manual_seed(7)
+    )
+    full_path = [source] + [step.next_state for step in steps]
+    assert len(observations) == 11
+    torch.testing.assert_close(
+        torch.stack(observations), torch.stack(full_path[:: nfe // 10]), rtol=0, atol=0
+    )
+
+
+def test_endpoint_sums_features_then_averages_cells():
+    generated = torch.tensor([[1.0, 2.0], [3.0, 4.0]], requires_grad=True)
+    loss = endpoint_loss(generated, torch.zeros_like(generated), "paired")
+    assert loss.item() == 15
+    loss.backward()
+    torch.testing.assert_close(generated.grad, generated.detach())
 
 
 def test_selected_distance_gradient_across_chunks():

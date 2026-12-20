@@ -12,6 +12,7 @@ from threadpoolctl import threadpool_limits
 from .bridge import Objective
 from .data import Cells, synthetic
 from .metrics import evaluate
+from .sample import observation_stride
 from .train import restore, train
 
 
@@ -30,6 +31,7 @@ def fingerprint(path):
 
 
 def summarize(reports):
+    """Report both means (Table 1) and medians (Table 2) across independent seeds."""
     rows = [r["overall"] for r in reports]
     return {
         key: {
@@ -56,7 +58,9 @@ def parser():
     run.add_argument("--width", type=int, default=512)
     run.add_argument("--layers", type=int, default=6)
     run.add_argument("--lr", type=float, default=3e-4)
-    run.add_argument("--steps", type=int, default=50)
+    run.add_argument(
+        "--steps", type=int, default=50, help="Euler–Maruyama steps during training"
+    )
     run.add_argument("--sigma", type=float, default=0.1)
     run.add_argument("--bank-weight", type=float, default=0.5)
     run.add_argument("--end-weight", type=float, default=1.0)
@@ -70,15 +74,103 @@ def parser():
         cmd.add_argument(
             "--samples", type=int, default=5000, help="Generated per condition"
         )
-        cmd.add_argument("--nfe", type=int, default=50)
+        cmd.add_argument(
+            "--nfe",
+            type=int,
+            default=50,
+            help="Integration steps during inference (multiple of 10)",
+        )
         cmd.add_argument("--quantile", type=float, default=0.95)
-        cmd.add_argument("--radius", type=float)
+        cmd.add_argument(
+            "--radius", type=float, help="Fixed support radius, overrides --quantile"
+        )
         cmd.add_argument("--save-paths", type=int, default=0, help="Per condition")
         cmd.add_argument("--threads", type=int, default=4)
         cmd.add_argument(
             "--device", default="cuda" if torch.cuda.is_available() else "cpu"
         )
     return p
+
+
+def _record_inputs(args, cells, seeds, config=None):
+    info = dict(
+        data_sha256=fingerprint(args.data),
+        seeds=seeds,
+        torch=str(torch.__version__),
+        numpy=np.__version__,
+        device=args.device,
+        threads=args.threads,
+        counts={
+            f"{split}/{name}": len(group)
+            for (split, name), group in cells.groups.items()
+        },
+    )
+    if config is not None:
+        info.update(checkpoint_sha256=fingerprint(args.checkpoint), config=config)
+    write_json(args.output / "inputs.json", info)
+
+
+def _evaluate_seed(args, cells, model, seed, sigma):
+    folder = args.output / str(seed)
+    report = evaluate(
+        model,
+        cells,
+        folder,
+        seed=seed,
+        sigma=sigma,
+        nfe=args.nfe,
+        samples=args.samples,
+        batch=args.batch,
+        quantile=args.quantile,
+        radius=args.radius,
+        device=args.device,
+        save_paths=args.save_paths,
+    )
+    write_json(folder / "metrics.json", report)
+    print(seed, report["overall"], flush=True)
+    return report
+
+
+def _train_and_evaluate(args, cells):
+    if len(set(args.seeds)) != len(args.seeds):
+        raise ValueError("Duplicate seeds")
+    objective = Objective(
+        steps=args.steps,
+        sigma=args.sigma,
+        bank_weight=args.bank_weight,
+        end_weight=args.end_weight,
+        endpoint=args.endpoint,
+    )
+    _record_inputs(args, cells, args.seeds)
+    reports = []
+    for seed in args.seeds:
+        model = train(
+            cells,
+            args.output / str(seed),
+            objective,
+            updates=args.updates,
+            batch=args.batch,
+            lr=args.lr,
+            width=args.width,
+            layers=args.layers,
+            seed=seed,
+            device=args.device,
+        )
+        reports.append(_evaluate_seed(args, cells, model, seed, objective.sigma))
+    return reports
+
+
+def _evaluate_checkpoint(args, cells):
+    model, config = restore(args.checkpoint, args.device)
+    if (
+        cells.names != config["names"]
+        or cells.z.shape[1] != config["architecture"]["dim"]
+    ):
+        raise ValueError("Checkpoint and input dimensions or condition labels disagree")
+    seed = config["seed"]
+    sigma = config["objective"]["sigma"]
+    _record_inputs(args, cells, [seed], config)
+    return _evaluate_seed(args, cells, model, seed, sigma)
 
 
 def main(argv=None):
@@ -90,78 +182,18 @@ def main(argv=None):
         raise FileExistsError(
             "Select an empty output directory to preserve previous runs"
         )
-    if args.nfe < 10 or args.nfe % 10 or args.samples < 2:
-        raise ValueError(
-            "Use a positive multiple of 10 for NFE and at least two samples"
-        )
+    observation_stride(args.nfe)
+    if args.samples < 2:
+        raise ValueError("Use at least two samples per condition")
+
     cells = Cells(args.data)
     args.output.mkdir(parents=True, exist_ok=True)
     torch.set_num_threads(args.threads)
-    if args.command == "evaluate":
-        model, config = restore(args.checkpoint, args.device)
-        if (
-            cells.names != config["names"]
-            or cells.z.shape[1] != config["architecture"]["dim"]
-        ):
-            raise ValueError(
-                "Checkpoint and input dimensions or condition labels disagree"
-            )
-        seeds = [config["seed"]]
-        sigma = config["objective"]["sigma"]
-    else:
-        seeds = args.seeds
-        if len(set(seeds)) != len(seeds):
-            raise ValueError("Duplicate seeds")
-        objective = Objective(
-            args.steps, args.sigma, args.bank_weight, args.end_weight, args.endpoint
-        )
-        sigma = args.sigma
-    info = dict(
-        data_sha256=fingerprint(args.data),
-        seeds=seeds,
-        torch=str(torch.__version__),
-        numpy=np.__version__,
-        device=args.device,
-        threads=args.threads,
-        counts={f"{s}/{n}": len(g) for (s, n), g in cells.groups.items()},
-    )
-    if args.command == "evaluate":
-        info.update(checkpoint_sha256=fingerprint(args.checkpoint), config=config)
-    write_json(args.output / "inputs.json", info)
-    reports = []
     with threadpool_limits(limits=args.threads, user_api="blas"):
-        for seed in seeds:
-            folder = args.output / str(seed)
-            if args.command == "run":
-                model = train(
-                    cells,
-                    folder,
-                    objective,
-                    updates=args.updates,
-                    batch=args.batch,
-                    lr=args.lr,
-                    width=args.width,
-                    layers=args.layers,
-                    seed=seed,
-                    device=args.device,
-                )
-            report = evaluate(
-                model,
-                cells,
-                folder,
-                seed=seed,
-                sigma=sigma,
-                nfe=args.nfe,
-                samples=args.samples,
-                batch=args.batch,
-                quantile=args.quantile,
-                radius=args.radius,
-                device=args.device,
-                save_paths=args.save_paths,
-            )
-            write_json(folder / "metrics.json", report)
-            print(seed, report["overall"], flush=True)
-            reports.append(report)
+        if args.command == "run":
+            reports = _train_and_evaluate(args, cells)
+        else:
+            reports = [_evaluate_checkpoint(args, cells)]
     write_json(args.output / "summary.json", summarize(reports))
 
 

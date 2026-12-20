@@ -5,6 +5,8 @@ import torch
 
 
 class Cells:
+    """Index real cells by split and treatment. Sorted names define checkpoint IDs."""
+
     def __init__(self, path):
         with np.load(path, allow_pickle=False) as raw:
             features = raw["z"].astype(np.float32)
@@ -32,6 +34,10 @@ class Cells:
             raise ValueError("Provide at least one named perturbation")
         self.groups = {}
         self.classes = {}
+        self._index_groups(split)
+
+    def _index_groups(self, split):
+        """Exclude held-out MoA annotations from the training label map."""
         for name in ["control", *self.names]:
             mask = self.labels == name
             for stage in ("train", "test"):
@@ -45,18 +51,24 @@ class Cells:
             self.classes[name] = next(iter(annotation), None)
 
     def get(self, stage, name, count=None, generator=None):
+        """Return the group or sample count cells with replacement."""
         idx = self.groups[stage, name]
         if count is not None:
             idx = idx[torch.randint(len(idx), (count,), generator=generator)]
         return self.z[idx]
 
     def batch(self, count, device, generator):
-        cid = torch.randint(len(self.names), (), generator=generator).item()
-        x = self.get("train", "control", count, generator)
-        y = self.get("train", self.names[cid], count, generator)
-        y = y[torch.randperm(count, generator=generator)]
-        c = torch.full((count,), cid, dtype=torch.long, device=device)
-        return x.to(device), y.to(device), c
+        """Section 2.5. Draw a condition, then two independent populations [B,D]."""
+        condition_id = torch.randint(len(self.names), (), generator=generator).item()
+        name = self.names[condition_id]
+        source = self.get("train", "control", count, generator)
+        target = self.get("train", name, count, generator)
+        # Random pairing is used for optimization only. No cell identities are shared.
+        permutation = torch.randperm(count, generator=generator)
+        condition_ids = torch.full(
+            (count,), condition_id, dtype=torch.long, device=device
+        )
+        return source.to(device), target[permutation].to(device), condition_ids
 
 
 def synthetic(path, seed=0):

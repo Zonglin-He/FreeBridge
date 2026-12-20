@@ -2,6 +2,7 @@
 
 import argparse
 import csv
+import itertools
 from pathlib import Path
 
 import numpy as np
@@ -57,19 +58,75 @@ def encoder(weights, device):
 
 @torch.inference_mode()
 def embed(model, samples, device, batch):
-    import itertools
+    """Encode batches of [H,W,3] crops as frozen [B,2048] features (Eq. 1)."""
 
     while group := list(itertools.islice(samples, batch)):
-        x = torch.from_numpy(np.stack(group)).to(device).permute(0, 3, 1, 2)
-        x = (
-            x - x.new_tensor([0.485, 0.456, 0.406])[None, :, None, None]
-        ) / x.new_tensor([0.229, 0.224, 0.225])[None, :, None, None]
-        yield model(x).cpu().numpy()
+        images = torch.from_numpy(np.stack(group)).to(device).permute(0, 3, 1, 2)
+        mean = images.new_tensor([0.485, 0.456, 0.406]).view(1, 3, 1, 1)
+        std = images.new_tensor([0.229, 0.224, 0.225]).view(1, 3, 1, 1)
+        yield model((images - mean) / std).cpu().numpy()
+
+
+def field_samples(manifest: Path, *, device: str, diameter: float, use_tiles: bool):
+    """Yield a CSV row and its crops. Load Cellpose once, only for missing masks."""
+    import tifffile
+
+    root = manifest.parent
+    segmenter = None
+    seen_channels = set()
+    with manifest.open(encoding="utf-8-sig", newline="") as handle:
+        for row in csv.DictReader(handle):
+            paths = [(root / row[ch]).resolve() for ch in ("red", "green", "blue")]
+            if seen_channels.intersection(paths):
+                raise ValueError(f"Repeated field channel in manifest: {paths}")
+            seen_channels.update(paths)
+            channels = [normalize(tifffile.imread(path)) for path in paths]
+            rgb = np.stack(channels, axis=2)
+
+            if use_tiles:
+                yield row, tiles(rgb)
+                continue
+
+            if row.get("mask"):
+                mask = tifffile.imread(root / row["mask"])
+            else:
+                if segmenter is None:
+                    from cellpose.models import CellposeModel
+
+                    segmenter = CellposeModel(
+                        model_type="cyto3",
+                        device=torch.device(device),
+                        gpu=device.startswith("cuda"),
+                    )
+                # Cellpose channels 1 and 3 select red cytoplasm and blue nuclei.
+                mask = segmenter.eval(
+                    rgb, diameter=diameter, channels=[1, 3], channel_axis=-1
+                )[0]
+            yield row, crops(rgb, mask)
+
+
+def export_embeddings(model, fields, output: Path, *, device: str, batch: int):
+    """Write one metadata row per encoded cell, preserving field and crop order."""
+    vectors = []
+    metadata = {"condition": [], "split": [], "moa": [], "field": []}
+    for row, samples in fields:
+        count = 0
+        for features in embed(model, samples, device, batch):
+            count += len(features)
+            vectors.append(features)
+        if count == 0:
+            raise ValueError(f"No crops in {row['red']}")
+        print(row["red"], count, flush=True)
+        metadata["field"].extend([row["red"]] * count)
+        metadata["condition"].extend([row["condition"]] * count)
+        metadata["split"].extend([row["split"]] * count)
+        metadata["moa"].extend([row.get("moa", "")] * count)
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    np.savez(output, z=np.concatenate(vectors), **metadata)
 
 
 def main():
-    import tifffile
-
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
     parser.add_argument("output", type=Path)
@@ -83,56 +140,11 @@ def main():
     parser.add_argument("--batch", type=int, default=32)
     parser.add_argument("--tiles", action="store_true", help="Unsegmented ablation")
     args = parser.parse_args()
-    root = args.manifest.parent
     model = encoder(args.weights, args.device)
-    segmenter = None
-    vectors, fields, splits, conditions, moas = [], [], [], [], []
-    seen = set()
-    with args.manifest.open(encoding="utf-8-sig", newline="") as handle:
-        for row in csv.DictReader(handle):
-            paths = [(root / row[ch]).resolve() for ch in ("red", "green", "blue")]
-            if seen.intersection(paths):
-                raise ValueError(f"Repeated field channel in manifest: {paths}")
-            seen.update(paths)
-            rgb = np.stack([normalize(tifffile.imread(p)) for p in paths], axis=2)
-            if args.tiles:
-                samples = tiles(rgb)
-            else:
-                if row.get("mask"):
-                    mask = tifffile.imread(root / row["mask"])
-                else:
-                    if segmenter is None:
-                        from cellpose.models import CellposeModel
-
-                        segmenter = CellposeModel(
-                            model_type="cyto3",
-                            device=torch.device(args.device),
-                            gpu=args.device.startswith("cuda"),
-                        )
-                    mask = segmenter.eval(
-                        rgb, diameter=args.diameter, channels=[1, 3], channel_axis=-1
-                    )[0]
-                samples = crops(rgb, mask)
-            n = 0
-            for features in embed(model, samples, args.device, args.batch):
-                n += len(features)
-                vectors.append(features)
-            print(row["red"], n, flush=True)
-            if n == 0:
-                raise ValueError(f"No crops in {row['red']}")
-            fields.extend([row["red"]] * n)
-            splits.extend([row["split"]] * n)
-            conditions.extend([row["condition"]] * n)
-            moas.extend([row.get("moa", "")] * n)
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    np.savez(
-        args.output,
-        z=np.concatenate(vectors),
-        condition=conditions,
-        split=splits,
-        moa=moas,
-        field=fields,
+    fields = field_samples(
+        args.manifest, device=args.device, diameter=args.diameter, use_tiles=args.tiles
     )
+    export_embeddings(model, fields, args.output, device=args.device, batch=args.batch)
 
 
 if __name__ == "__main__":

@@ -69,16 +69,47 @@ test,drug@dose,class_A,d1.tif,d2.tif,d3.tif,
 
 Each group needs at least one training cell and two test cells. Use independent wells, plates or replicates for a serious evaluation. Define cell types and batches consistently. Run separately for populations requiring different control pools. RxRx1 and JUMP require user-prepared manifests or embeddings and a documented channel and split policy. The code does not infer those choices. Embeddings are held in RAM. Exact leave-one-out calibration is quadratic in the number of training cells in each bank, with blocked distance computation.
 
-## Method and implementation choices
+## Reading the code
 
-| Paper | Implementation |
-| --- | --- |
-| §2.2, Eqs. 1–2 | [State unit](freebridge/images.py). Instance crops of 96 × 96, frozen ResNet-50 after global pooling, 2,048 features |
-| §§2.3–2.4, Eqs. 3–9 | [Bridge](freebridge/bridge.py). Scalar isotropic diffusion, squared Euclidean distance to the nearest real batch member, detached nearest-neighbor index |
-| §2.5 | [Sampling](freebridge/data.py). Uniform condition per batch, two independent draws with replacement, random target permutation, support bank formed by their union |
-| §2.6, Eqs. 11–12 | [Training](freebridge/train.py). Backpropagate through all 50 Euler–Maruyama steps. Each left endpoint contributes control energy divided by 2σ² and the weighted state cost, averaged across steps and cells |
-| §3.1 and Table 2 | Width 512, six affine layers, Adam at 0.0003, batch 256, default support weight 0.5 |
-| §3.1 and Tables 1–3 | [Metrics](freebridge/metrics.py). Pooled and macro-averaged FID/KID, linear MoA probe and trajectory feasibility |
+Start with `train_step` for a single Adam update or `Objective.__call__` for the mathematics. The [CLI](freebridge/cli.py) handles seeds, checkpoint selection and reports. Here B counts cells in the batch, D is the feature dimension, and K counts integration steps.
+
+| Paper | Code in execution order | Inputs and outputs |
+| --- | --- | --- |
+| §2.2, Eqs. 1–2 | [images.py](freebridge/images.py) · `field_samples` → `embed` → `export_embeddings` | 96 × 96 crops → frozen ResNet-50 → one 2,048-vector per cell |
+| §2.5 | [data.py](freebridge/data.py) · `Cells.batch` | Draw one condition, independent source and shuffled target batches `[B,D]`, and condition IDs `[B]` |
+| §2.6 | [train.py](freebridge/train.py) · `train` → `train_step` | Compute loss, backpropagate through the whole path and take one Adam step |
+| Eq. 11 | [dynamics.py](freebridge/dynamics.py) · `Drift.forward` and `euler_maruyama` | Each interval yields the current state, velocity and next state, all `[B,D]` |
+| Eqs. 9, 12 | [bridge.py](freebridge/bridge.py) · `Objective`, `nearest_sq` and `endpoint_loss` | Score each left endpoint against the real bank `[2B,D]`. Score the generated terminal batch separately |
+| §3.1, Table 2 | [sample.py](freebridge/sample.py) · `observed_states` | Stream 11 evenly spaced states from the same solver for inference and evaluation |
+| §3.1, Tables 1–3 | [metrics.py](freebridge/metrics.py) · `evaluate` | Score nine interior states per path for feasibility and use final states for FID, KID and MoA |
+
+### Following one training batch
+
+After creating `data/toy.npz` in the quick start, run this example from the project root. Set a breakpoint inside the loop in `Objective.__call__` to inspect any interval.
+
+~~~python
+import torch
+from freebridge.bridge import Objective
+from freebridge.data import Cells
+from freebridge.dynamics import Drift
+
+torch.manual_seed(0)
+cells = Cells("data/toy.npz")
+source, target, condition_ids = cells.batch(8, "cpu", torch.Generator().manual_seed(1))
+model = Drift(dim=source.shape[1], conditions=len(cells.names), width=64)
+objective = Objective(steps=10, sigma=0.1, bank_weight=0.5)
+terms = objective(model, source, target, condition_ids)
+terms["loss"].backward()
+print({key: value.item() for key, value in terms.items()})
+~~~
+
+In Eq. 12 the time average over K intervals supplies the factor Δt = 1/K. The control term already includes 1/(2σ²). The logged support and endpoint terms are unweighted. Their sum with the control term is computed as
+
+~~~python
+loss = control + bank_weight * support + end_weight * endpoint
+~~~
+
+Use `--steps` for training and `--nfe` for inference. Both default to 50. The default MLP has five hidden layers of width 512 and one output layer of width D. Training uses Adam at 0.0003 and batches of 256. Existing `bridge.pt` files and imports of `Drift` and `integrate` from `freebridge.bridge` remain supported.
 
 ### Choices left open by the text
 
